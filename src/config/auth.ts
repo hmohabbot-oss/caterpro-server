@@ -6,13 +6,18 @@ import { getDB, mongoClient } from "./db.js";
 
 const db = getDB();
 
+const normalizedClientUrl = env.clientUrl.replace(/\/$/, "");
+const trustedOrigins = Array.from(
+  new Set([normalizedClientUrl, "http://localhost:3000"].filter(Boolean))
+);
+
 export const auth = betterAuth({
   database: mongodbAdapter(db, {
     client: mongoClient,
   }),
   secret: env.betterAuthSecret,
   baseURL: env.betterAuthUrl,
-  trustedOrigins: [env.clientUrl, "http://localhost:3000"],
+  trustedOrigins,
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 6,
@@ -61,5 +66,11 @@ export const auth = betterAuth({
       },
     },
   },
-  plugins: [jwt()],
+  plugins: [
+    jwt({
+      jwt: {
+        expirationTime: "7d",
+      },
+    }),
+  ],
 });
