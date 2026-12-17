@@ -58,11 +58,10 @@ ${JSON.stringify(packageCatalog, null, 2)}`;
 
     const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
     const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+      model: "gemini-3.5-flash-lite",
       contents: message.trim(),
       config: {
         systemInstruction,
-        temperature: 0.4,
       },
     });
 
@@ -76,9 +75,12 @@ ${JSON.stringify(packageCatalog, null, 2)}`;
     });
   } catch (error) {
     console.error("AI Assistant error:", error);
+    const errMessage =
+      error instanceof Error ? error.message : "Unknown error";
     res.status(500).json({
       success: false,
       message: "CaterPro Assistant encountered an error. Please try again later.",
+      detail: process.env.NODE_ENV !== "production" ? errMessage : undefined,
     });
   }
 });
