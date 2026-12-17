@@ -7,6 +7,9 @@ import { auth } from "./config/auth.js";
 import { verifyAuth, requireRole } from "./middlewares/auth.middleware.js";
 import categoryRoutes from "./routes/category.routes.js";
 import packageRoutes from "./routes/package.routes.js";
+import bookingRoutes from "./routes/booking.routes.js";
+import paymentRoutes from "./routes/payment.routes.js";
+import reviewRoutes from "./routes/review.routes.js";
 
 const app = express();
 
@@ -20,11 +23,12 @@ app.use(
   })
 );
 
-// 2. Mount BetterAuth BEFORE express.json() (Express v5 wildcard syntax)
+// 2. Mount BetterAuth BEFORE body parsers (Express v5 wildcard syntax)
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
-// 3. Body parser for all other API routes
+// 3. Body parsers (urlencoded is required for SSLCommerz POST callbacks)
 app.use(express.json({ limit: "10mb" }));
+app.use(express.urlencoded({ extended: true }));
 
 // 4. Health check routes
 app.get("/", (_req: Request, res: Response) => {
@@ -53,10 +57,7 @@ app.get("/api/health", async (_req: Request, res: Response) => {
 
 // 5. Protected auth test routes
 app.get("/api/me", verifyAuth, (req: Request, res: Response) => {
-  res.json({
-    success: true,
-    user: req.user,
-  });
+  res.json({ success: true, user: req.user });
 });
 
 app.get(
@@ -75,6 +76,9 @@ app.get(
 // 6. Feature API routes
 app.use("/api/categories", categoryRoutes);
 app.use("/api/packages", packageRoutes);
+app.use("/api/bookings", bookingRoutes);
+app.use("/api/payments", paymentRoutes);
+app.use("/api/reviews", reviewRoutes);
 
 // 7. Global 404 fallback for unknown API routes
 app.use((_req: Request, res: Response) => {
@@ -84,7 +88,6 @@ app.use((_req: Request, res: Response) => {
   });
 });
 
-// Start server locally (Vercel uses the exported app)
 async function startServer() {
   try {
     await connectDB();
