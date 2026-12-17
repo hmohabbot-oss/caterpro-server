@@ -5,6 +5,8 @@ import { env } from "./config/env.js";
 import { connectDB } from "./config/db.js";
 import { auth } from "./config/auth.js";
 import { verifyAuth, requireRole } from "./middlewares/auth.middleware.js";
+import categoryRoutes from "./routes/category.routes.js";
+import packageRoutes from "./routes/package.routes.js";
 
 const app = express();
 
@@ -49,7 +51,7 @@ app.get("/api/health", async (_req: Request, res: Response) => {
   }
 });
 
-// 5. Protected test routes for Auth & RBAC verification
+// 5. Protected auth test routes
 app.get("/api/me", verifyAuth, (req: Request, res: Response) => {
   res.json({
     success: true,
@@ -70,7 +72,11 @@ app.get(
   }
 );
 
-// 6. Global 404 fallback for unknown API routes
+// 6. Feature API routes
+app.use("/api/categories", categoryRoutes);
+app.use("/api/packages", packageRoutes);
+
+// 7. Global 404 fallback for unknown API routes
 app.use((_req: Request, res: Response) => {
   res.status(404).json({
     success: false,
