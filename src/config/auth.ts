@@ -10,6 +10,7 @@ const normalizedClientUrl = env.clientUrl.replace(/\/$/, "");
 const trustedOrigins = Array.from(
   new Set([normalizedClientUrl, "http://localhost:3000"].filter(Boolean))
 );
+const isHttps = env.betterAuthUrl.startsWith("https://");
 
 export const auth = betterAuth({
   database: mongodbAdapter(db, {
@@ -18,6 +19,12 @@ export const auth = betterAuth({
   secret: env.betterAuthSecret,
   baseURL: env.betterAuthUrl,
   trustedOrigins,
+  advanced: {
+    defaultCookieAttributes: {
+      sameSite: isHttps ? "none" : "lax",
+      secure: isHttps,
+    },
+  },
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 6,
