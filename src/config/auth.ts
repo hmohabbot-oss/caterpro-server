@@ -2,9 +2,11 @@ import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { jwt } from "better-auth/plugins";
 import { env } from "./env.js";
-import { getDB, mongoClient } from "./db.js";
+import { mongoClient } from "./db.js";
 
-const db = getDB();
+// The adapter is constructed at module load, before Vercel's request-time
+// connection middleware runs. This handle still uses the shared MongoClient.
+const db = mongoClient.db(env.dbName);
 
 const normalizedClientUrl = env.clientUrl.replace(/\/$/, "");
 const trustedOrigins = Array.from(

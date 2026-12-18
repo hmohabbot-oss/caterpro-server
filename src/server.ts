@@ -27,6 +27,27 @@ app.use(
   })
 );
 
+app.get("/", (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    message: "CaterPro Server is running!",
+  });
+});
+
+// Vercel may reuse this module across requests, so establish the shared connection
+// before Better Auth or any route accesses MongoDB on each invocation.
+app.use(async (_req: Request, res: Response, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch {
+    res.status(500).json({
+      success: false,
+      message: "Database connection failed.",
+    });
+  }
+});
+
 // 2. Mount BetterAuth BEFORE body parsers (Express v5 wildcard syntax)
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
@@ -35,13 +56,6 @@ app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
 
 // 4. Health check routes
-app.get("/", (_req: Request, res: Response) => {
-  res.json({
-    success: true,
-    message: "CaterPro Server is running!",
-  });
-});
-
 app.get("/api/health", async (_req: Request, res: Response) => {
   try {
     await connectDB();
