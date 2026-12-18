@@ -1,16 +1,16 @@
 {
   "name": "caterpro-server",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "CaterPro Catering Service Management Platform API",
+  "main": "dist/server.js",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "seed": "tsx src/seed.ts"
   },
   "keywords": [],
-  "type": "commonjs",
   "dependencies": {
     "@google/genai": "^3.11.0",
     "better-auth": "^1.7.30",
