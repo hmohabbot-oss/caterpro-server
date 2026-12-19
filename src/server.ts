@@ -8,7 +8,7 @@ import { verifyAuth, requireRole } from "./middlewares/auth.middleware.js";
 import categoryRoutes from "./routes/category.routes.js";
 import packageRoutes from "./routes/package.routes.js";
 import bookingRoutes from "./routes/booking.routes.js";
-import paymentRoutes from "./routes/payment.routes.js";
+import paymentRoutes, { stripeWebhookHandler } from "./routes/payment.routes.js";
 import reviewRoutes from "./routes/review.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
 import managerRoutes from "./routes/manager.routes.js";
@@ -50,6 +50,13 @@ app.use(async (_req: Request, res: Response, next) => {
 
 // 2. Mount BetterAuth BEFORE body parsers (Express v5 wildcard syntax)
 app.all("/api/auth/*splat", toNodeHandler(auth));
+
+// Stripe signature verification requires the original bytes, before express.json().
+app.post(
+  "/api/payments/stripe/webhook",
+  express.raw({ type: "application/json", limit: "1mb" }),
+  stripeWebhookHandler
+);
 
 // 3. Body parsers (urlencoded is required for SSLCommerz POST callbacks)
 app.use(express.json({ limit: "10mb" }));

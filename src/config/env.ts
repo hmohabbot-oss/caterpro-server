@@ -14,6 +14,8 @@ export const env = {
   sslcommerzStoreId: process.env.SSLCOMMERZ_STORE_ID || "",
   sslcommerzStorePasswd: process.env.SSLCOMMERZ_STORE_PASSWD || "",
   sslcommerzIsLive: process.env.SSLCOMMERZ_IS_LIVE === "true",
+  stripeSecretKey: process.env.STRIPE_SECRET_KEY || "",
+  stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || "",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
 };
 

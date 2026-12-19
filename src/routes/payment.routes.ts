@@ -1,17 +1,450 @@
 import { Router, Request, Response } from "express";
 import { ObjectId } from "mongodb";
 import crypto from "crypto";
+import Stripe from "stripe";
 import { env } from "../config/env.js";
 import { getDB } from "../config/db.js";
 import { verifyAuth, requireRole } from "../middlewares/auth.middleware.js";
 
 const router = Router();
+let stripeClient: Stripe | null = null;
+
+function getStripeClient(): Stripe | null {
+  if (!/^(sk|rk)_test_/.test(env.stripeSecretKey)) return null;
+  if (!stripeClient) stripeClient = new Stripe(env.stripeSecretKey);
+  return stripeClient;
+}
+
+function stripeAmountFromBDT(amount: number): number | null {
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  // Stripe treats BDT as a two-decimal currency; API amounts are in paisa.
+  const amountInPaisa = Math.round((amount + Number.EPSILON) * 100);
+  if (!Number.isSafeInteger(amountInPaisa) || amountInPaisa > 99_999_999) {
+    return null;
+  }
+  return amountInPaisa;
+}
+
+async function findReusableStripeSession(
+  db: ReturnType<typeof getDB>,
+  stripe: Stripe,
+  bookingId: ObjectId
+): Promise<{ checkoutUrl: string } | { processing: true } | null> {
+  const payment = await db.collection("payments").findOne({
+    bookingId,
+    paymentProvider: "stripe",
+    status: "pending",
+    stripeCheckoutSessionId: { $type: "string" },
+  });
+
+  if (!payment?.stripeCheckoutSessionId) return null;
+
+  const session = await stripe.checkout.sessions.retrieve(
+    String(payment.stripeCheckoutSessionId)
+  );
+  if (session.status === "open" && session.url && session.expires_at * 1000 > Date.now()) {
+    return { checkoutUrl: session.url };
+  }
+  if (session.status === "complete") return { processing: true };
+
+  await db.collection("payments").updateOne(
+    { _id: payment._id, status: "pending" },
+    {
+      $set: {
+        status: "failed",
+        stripeSessionStatus: "expired",
+        updatedAt: new Date(),
+      },
+    }
+  );
+  return null;
+}
+
+async function handleStripeCheckoutEvent(
+  event: Stripe.Event,
+  session: Stripe.Checkout.Session,
+  successful: boolean
+): Promise<void> {
+  const db = getDB();
+  const paymentAttemptId = session.metadata?.paymentAttemptId;
+  const paymentFilter = {
+    paymentProvider: "stripe",
+    $or: [
+      { stripeCheckoutSessionId: session.id },
+      ...(paymentAttemptId ? [{ stripePaymentAttemptId: paymentAttemptId }] : []),
+    ],
+  };
+  const payment = await db.collection("payments").findOne(paymentFilter);
+  if (!payment) {
+    // Let Stripe retry if the event arrives before the session record is persisted.
+    throw new Error("Stripe payment record is not available yet.");
+  }
+
+  const bookingId = payment.bookingId as ObjectId;
+  if (
+    !bookingId ||
+    !ObjectId.isValid(String(bookingId)) ||
+    session.metadata?.bookingId !== String(bookingId) ||
+    session.metadata?.customerId !== String(payment.customerId) ||
+    (payment.stripeCheckoutSessionId && payment.stripeCheckoutSessionId !== session.id) ||
+    session.currency !== "bdt" ||
+    (session.amount_total !== null &&
+      session.amount_total !== stripeAmountFromBDT(Number(payment.amount)))
+  ) {
+    throw new Error("Stripe Checkout event does not match its payment record.");
+  }
+
+  const booking = await db.collection("bookings").findOne({ _id: bookingId });
+  if (!booking || booking.customerId !== payment.customerId) {
+    throw new Error("Stripe Checkout event booking could not be verified.");
+  }
+
+  const now = new Date();
+  const paymentCollection = db.collection("payments");
+  const bookingCollection = db.collection("bookings");
+  const paymentMatch = { _id: payment._id, status: { $ne: "paid" } };
+  const intentId =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id;
+
+  if (successful) {
+    if (session.payment_status !== "paid" || session.amount_total === null) return;
+
+    await bookingCollection.updateOne(
+      { _id: bookingId, paymentStatus: { $ne: "paid" } },
+      {
+        $set: {
+          paymentStatus: "paid",
+          transactionId: session.id,
+          paidAt: now,
+          updatedAt: now,
+        },
+        $unset: {
+          stripeCheckoutLockId: "",
+          stripeCheckoutLockExpiresAt: "",
+          activeStripeCheckoutSessionId: "",
+        },
+      }
+    );
+    await paymentCollection.updateOne(paymentMatch, {
+      $set: {
+        stripeCheckoutSessionId: session.id,
+        stripePaymentIntentId: intentId,
+        stripeEventId: event.id,
+        stripeSessionStatus: session.status,
+        status: "paid",
+        paidAt: now,
+        updatedAt: now,
+      },
+    });
+    return;
+  }
+
+  const isExpired = event.type === "checkout.session.expired";
+  await paymentCollection.updateOne(paymentMatch, {
+    $set: {
+      stripeCheckoutSessionId: session.id,
+      stripeEventId: event.id,
+      stripeSessionStatus: session.status,
+      status: "failed",
+      updatedAt: now,
+    },
+  });
+  await bookingCollection.updateOne(
+    {
+      _id: bookingId,
+      paymentStatus: { $ne: "paid" },
+      activeStripeCheckoutSessionId: session.id,
+    },
+    {
+      $set: {
+        paymentStatus: isExpired ? "unpaid" : "failed",
+        updatedAt: now,
+      },
+      $unset: { activeStripeCheckoutSessionId: "" },
+    }
+  );
+}
+
+export async function stripeWebhookHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
+  const stripe = getStripeClient();
+  const signature = req.headers["stripe-signature"];
+  if (!stripe || !env.stripeWebhookSecret) {
+    res.status(503).json({ success: false, message: "Stripe Test Mode webhook is not configured." });
+    return;
+  }
+  if (!Buffer.isBuffer(req.body) || typeof signature !== "string") {
+    res.status(400).json({ success: false, message: "Invalid Stripe webhook request." });
+    return;
+  }
+
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      signature,
+      env.stripeWebhookSecret
+    );
+  } catch {
+    res.status(400).json({ success: false, message: "Invalid Stripe webhook signature." });
+    return;
+  }
+
+  try {
+    if (
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded"
+    ) {
+      await handleStripeCheckoutEvent(
+        event,
+        event.data.object as Stripe.Checkout.Session,
+        true
+      );
+    } else if (
+      event.type === "checkout.session.async_payment_failed" ||
+      event.type === "checkout.session.expired"
+    ) {
+      await handleStripeCheckoutEvent(
+        event,
+        event.data.object as Stripe.Checkout.Session,
+        false
+      );
+    }
+    res.json({ received: true });
+  } catch (error) {
+    console.error(
+      "Stripe webhook processing failed:",
+      error instanceof Error ? error.name : "UnknownError"
+    );
+    res.status(500).json({ success: false, message: "Stripe webhook processing failed." });
+  }
+}
 
 function getSSLBaseUrl() {
   return env.sslcommerzIsLive
     ? "https://securepay.sslcommerz.com"
     : "https://sandbox.sslcommerz.com";
 }
+
+// POST /api/payments/stripe/checkout-session - Customer starts a one-time Stripe payment.
+router.post(
+  "/stripe/checkout-session",
+  verifyAuth,
+  requireRole("customer"),
+  async (req: Request, res: Response) => {
+    const stripe = getStripeClient();
+    if (!stripe) {
+      res.status(503).json({ success: false, message: "Stripe Test Mode is not configured on the server." });
+      return;
+    }
+
+    const { bookingId } = req.body || {};
+    if (!bookingId || !ObjectId.isValid(String(bookingId))) {
+      res.status(400).json({ success: false, message: "Valid bookingId is required." });
+      return;
+    }
+
+    const db = getDB();
+    const id = new ObjectId(String(bookingId));
+    const booking = await db.collection("bookings").findOne({ _id: id });
+    if (!booking) {
+      res.status(404).json({ success: false, message: "Booking not found." });
+      return;
+    }
+    if (booking.customerId !== req.user!.id) {
+      res.status(403).json({ success: false, message: "You can only pay for your own bookings." });
+      return;
+    }
+    if (booking.bookingStatus !== "completed") {
+      res.status(400).json({
+        success: false,
+        message: "Payment is only allowed after the event is marked as Completed.",
+      });
+      return;
+    }
+    if (booking.paymentStatus === "paid") {
+      res.status(409).json({ success: false, message: "This booking has already been paid." });
+      return;
+    }
+
+    try {
+      const payments = db.collection("payments");
+      const existingPaid = await payments.findOne({ bookingId: id, status: "paid" });
+      if (existingPaid) {
+        res.status(409).json({ success: false, message: "A verified payment already exists." });
+        return;
+      }
+
+      const amountInPaisa = stripeAmountFromBDT(Number(booking.totalAmount));
+      if (amountInPaisa === null) {
+        res.status(400).json({ success: false, message: "Booking amount is outside Stripe's supported range." });
+        return;
+      }
+      const amount = amountInPaisa / 100;
+      const lockId = crypto.randomUUID();
+      const now = new Date();
+      const lockResult = await db.collection("bookings").updateOne(
+        {
+          _id: id,
+          bookingStatus: "completed",
+          paymentStatus: { $ne: "paid" },
+          $or: [
+            { stripeCheckoutLockExpiresAt: { $exists: false } },
+            { stripeCheckoutLockExpiresAt: { $lte: now } },
+          ],
+        },
+        {
+          $set: {
+            stripeCheckoutLockId: lockId,
+            stripeCheckoutLockExpiresAt: new Date(now.getTime() + 120_000),
+          },
+        }
+      );
+
+      if (lockResult.modifiedCount !== 1) {
+        const existing = await findReusableStripeSession(db, stripe, id);
+        if (existing && "checkoutUrl" in existing) {
+          res.json({ success: true, checkoutUrl: existing.checkoutUrl });
+          return;
+        }
+        res.status(409).json({
+          success: false,
+          message:
+            existing && "processing" in existing
+              ? "Payment is being confirmed. Please refresh shortly."
+              : "A payment session is already being created. Please try again shortly.",
+        });
+        return;
+      }
+
+      try {
+        const existing = await findReusableStripeSession(db, stripe, id);
+        if (existing && "checkoutUrl" in existing) {
+          res.json({ success: true, checkoutUrl: existing.checkoutUrl });
+          return;
+        }
+        if (existing && "processing" in existing) {
+          res.status(409).json({
+            success: false,
+            message: "Payment is being confirmed. Please refresh shortly.",
+          });
+          return;
+        }
+
+        const paymentAttemptId = crypto.randomUUID();
+        const paymentResult = await payments.insertOne({
+          transactionId: `STRIPE-${paymentAttemptId}`,
+          stripePaymentAttemptId: paymentAttemptId,
+          bookingId: id,
+          packageTitle: String(booking.packageTitle || "Catering booking"),
+          customerId: req.user!.id,
+          customerName: req.user!.name,
+          customerEmail: req.user!.email,
+          managerId: String(booking.managerId),
+          managerName: String(booking.managerName),
+          amount,
+          stripeAmount: amountInPaisa,
+          currency: "BDT",
+          paymentProvider: "stripe",
+          paymentMethod: "Stripe",
+          status: "pending",
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        let session: Stripe.Checkout.Session;
+        try {
+          const metadata = {
+            bookingId: id.toString(),
+            customerId: req.user!.id,
+            paymentAttemptId,
+          };
+          session = await stripe.checkout.sessions.create(
+            {
+              mode: "payment",
+              line_items: [
+                {
+                  price_data: {
+                    currency: "bdt",
+                    product_data: {
+                      name: String(booking.packageTitle || "Catering booking").slice(0, 127),
+                    },
+                    unit_amount: amountInPaisa,
+                  },
+                  quantity: 1,
+                },
+              ],
+              customer_email: booking.customerEmail || req.user!.email || undefined,
+              success_url: `${env.clientUrl.replace(/\/$/, "")}/dashboard/customer/bookings/${id}?payment=success`,
+              cancel_url: `${env.clientUrl.replace(/\/$/, "")}/dashboard/customer/bookings/${id}?payment=cancelled`,
+              metadata,
+              payment_intent_data: { metadata },
+            },
+            { idempotencyKey: `caterpro-checkout-${paymentAttemptId}` }
+          );
+        } catch (error) {
+          await payments.updateOne(
+            { _id: paymentResult.insertedId, status: { $ne: "paid" } },
+            { $set: { status: "failed", updatedAt: new Date() } }
+          );
+          throw error;
+        }
+
+        const updatedPayment = await payments.updateOne(
+          { _id: paymentResult.insertedId, status: { $ne: "paid" } },
+          {
+            $set: {
+              transactionId: session.id,
+              stripeCheckoutSessionId: session.id,
+              stripeSessionStatus: session.status,
+              stripeSessionExpiresAt: session.expires_at
+                ? new Date(session.expires_at * 1000)
+                : undefined,
+              updatedAt: new Date(),
+            },
+          }
+        );
+
+        if (updatedPayment.matchedCount) {
+          await db.collection("bookings").updateOne(
+            { _id: id, paymentStatus: { $ne: "paid" } },
+            {
+              $set: {
+                paymentStatus: "pending",
+                activeStripeCheckoutSessionId: session.id,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+
+        res.json({ success: true, checkoutUrl: session.url });
+      } finally {
+        await db.collection("bookings").updateOne(
+          { _id: id, stripeCheckoutLockId: lockId },
+          {
+            $unset: {
+              stripeCheckoutLockId: "",
+              stripeCheckoutLockExpiresAt: "",
+            },
+          }
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Stripe Checkout session creation failed:",
+        error instanceof Error ? error.name : "UnknownError"
+      );
+      if (!res.headersSent) {
+        res.status(502).json({ success: false, message: "Could not start Stripe Checkout." });
+      }
+    }
+  }
+);
 
 // POST /api/payments/init - Customer initiates SSLCommerz payment ONLY after booking is Completed
 router.post(
