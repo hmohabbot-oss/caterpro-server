@@ -16,6 +16,11 @@ export const env = {
   sslcommerzIsLive: process.env.SSLCOMMERZ_IS_LIVE === "true",
   stripeSecretKey: process.env.STRIPE_SECRET_KEY || "",
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || "",
+  smtpHost: process.env.SMTP_HOST || "",
+  smtpPort: Number(process.env.SMTP_PORT) || 587,
+  smtpUser: process.env.SMTP_USER || "",
+  smtpPassword: process.env.SMTP_PASSWORD || "",
+  emailFrom: process.env.EMAIL_FROM || "",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
 };
 

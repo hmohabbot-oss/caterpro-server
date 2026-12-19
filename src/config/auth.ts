@@ -1,8 +1,10 @@
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { jwt } from "better-auth/plugins";
+import { waitUntil } from "@vercel/functions";
 import { env } from "./env.js";
 import { mongoClient } from "./db.js";
+import { sendPasswordResetEmail } from "./email.js";
 
 // The adapter is constructed at module load, before Vercel's request-time
 // connection middleware runs. This handle still uses the shared MongoClient.
@@ -22,6 +24,18 @@ export const auth = betterAuth({
   baseURL: env.betterAuthUrl,
   trustedOrigins,
   advanced: {
+    backgroundTasks: {
+      handler: (promise) => {
+        const task = promise.catch((error: unknown) => {
+          console.error(
+            "Better Auth background task failed:",
+            error instanceof Error ? error.name : "UnknownError"
+          );
+        });
+        if (process.env.VERCEL === "1") waitUntil(task);
+        else void task;
+      },
+    },
     defaultCookieAttributes: {
       sameSite: isHttps ? "none" : "lax",
       secure: isHttps,
@@ -30,6 +44,10 @@ export const auth = betterAuth({
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 6,
+    resetPasswordTokenExpiresIn: 60 * 60,
+    sendResetPassword: async ({ user, url }) => {
+      await sendPasswordResetEmail(user.email, user.name, url);
+    },
   },
   ...(env.googleClientId && env.googleClientSecret
     ? {
